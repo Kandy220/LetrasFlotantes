@@ -49,6 +49,14 @@ class MainActivity : Activity() {
         layout.addView(button("2. Permiso: acceso a notificaciones") {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         })
+        layout.addView(button("3. Opcional: subir con el teclado") {
+            Toast.makeText(
+                this,
+                "Activa \"Letras Flotantes (teclado)\". Solo detecta si el teclado está abierto.",
+                Toast.LENGTH_LONG
+            ).show()
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
         layout.addView(button("Iniciar letras") {
             if (!Settings.canDrawOverlays(this)) {
                 Toast.makeText(this, "Falta el permiso 1", Toast.LENGTH_SHORT).show()
@@ -56,6 +64,15 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Falta el permiso 2", Toast.LENGTH_SHORT).show()
             } else {
                 startForegroundService(Intent(this, OverlayService::class.java))
+            }
+        })
+        layout.addView(button("Mover / bloquear posición") {
+            if (!Settings.canDrawOverlays(this) || !listenerEnabled()) {
+                Toast.makeText(this, "Faltan permisos", Toast.LENGTH_SHORT).show()
+            } else {
+                startForegroundService(
+                    Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_TOGGLE_MOVE)
+                )
             }
         })
         layout.addView(button("Detener") {
@@ -71,14 +88,20 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        val a = if (Settings.canDrawOverlays(this)) "✔" else "✘"
-        val b = if (listenerEnabled()) "✔" else "✘"
-        status.text = "Sobre otras apps: $a\nAcceso a notificaciones: $b"
+        fun mark(ok: Boolean) = if (ok) "✔" else "✘"
+        status.text = "Sobre otras apps: ${mark(Settings.canDrawOverlays(this))}\n" +
+            "Acceso a notificaciones: ${mark(listenerEnabled())}\n" +
+            "Subir con teclado (opcional): ${mark(accessibilityEnabled())}"
     }
 
     private fun listenerEnabled(): Boolean {
         val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
         return flat?.contains(packageName) == true
+    }
+
+    private fun accessibilityEnabled(): Boolean {
+        val flat = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        return flat?.contains("$packageName/") == true
     }
 
     private fun button(label: String, onClick: () -> Unit) = Button(this).apply {

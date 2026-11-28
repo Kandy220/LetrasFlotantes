@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="keyboard_watcher_desc">Solo detecta si el teclado está abierto para subir las letras. No lee ni guarda nada de lo que escribes.</string>
+</resources>

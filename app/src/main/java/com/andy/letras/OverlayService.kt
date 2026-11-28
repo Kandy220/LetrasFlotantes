@@ -1,5 +1,6 @@
 package com.andy.letras
 
+import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -22,8 +24,10 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
-import android.view.ViewGroup
+import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONArray
@@ -50,8 +54,14 @@ data class Line(val timeMs: Long, val text: String)
 
 class OverlayService : Service() {
 
+    companion object {
+        const val ACTION_TOGGLE_MOVE = "com.andy.letras.TOGGLE_MOVE"
+    }
+
     private lateinit var wm: WindowManager
+    private lateinit var lp: WindowManager.LayoutParams
     private var root: LinearLayout? = null
+    private lateinit var bg: GradientDrawable
     private lateinit var currentView: HaloTextView
     private lateinit var nextView: HaloTextView
 
@@ -63,10 +73,22 @@ class OverlayService : Service() {
     private var loadedKey = ""
     private var statusMessage = ""
 
+    // posición / modo mover
+    private var editMode = false
+    private var savedX = 0
+    private var savedY = 0
+    private var shown = false
+    private var moveAnim: ValueAnimator? = null
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var startX = 0
+    private var startY = 0
+
     private val tick = object : Runnable {
         override fun run() {
             try {
                 update()
+                followKeyboard()
             } catch (_: Exception) {
             }
             handler.postDelayed(this, 300)
@@ -86,12 +108,17 @@ class OverlayService : Service() {
             createOverlay()
             handler.post(tick)
         }
+        if (intent?.action == ACTION_TOGGLE_MOVE) setEditMode(!editMode)
         return START_STICKY
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        root?.let { runCatching { wm.removeView(it) } }
+        moveAnim?.cancel()
+        root?.let {
+            it.animate().cancel()
+            runCatching { wm.removeView(it) }
+        }
         root = null
         executor.shutdownNow()
         super.onDestroy()
@@ -109,10 +136,21 @@ class OverlayService : Service() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
+        val toggle = PendingIntent.getForegroundService(
+            this, 1,
+            Intent(this, OverlayService::class.java).setAction(ACTION_TOGGLE_MOVE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val action = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_menu_mylocation),
+            "Mover / bloquear",
+            toggle
+        ).build()
         val n = Notification.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("Letras flotantes activas")
             .setContentIntent(open)
+            .addAction(action)
             .build()
         if (Build.VERSION.SDK_INT >= 34) {
             // 0x40000000 = FOREGROUND_SERVICE_TYPE_SPECIAL_USE
@@ -134,33 +172,172 @@ class OverlayService : Service() {
             gravity = Gravity.CENTER
             alpha = 0.7f
         }
+        bg = GradientDrawable().apply {
+            setColor(0x30000000) // fondo casi transparente
+            cornerRadius = dp(14).toFloat()
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(8))
-            background = GradientDrawable().apply {
-                setColor(0x30000000) // fondo casi transparente
-                cornerRadius = dp(14).toFloat()
-            }
+            background = bg
             addView(currentView, LinearLayout.LayoutParams(-1, -2))
             addView(nextView, LinearLayout.LayoutParams(-1, -2))
-            visibility = android.view.View.GONE
+            visibility = View.GONE
+            alpha = 0f
         }
         root = box
 
-        val lp = WindowManager.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+        val dm = resources.displayMetrics
+        val width = (dm.widthPixels * 0.92f).toInt()
+        val prefs = getSharedPreferences("pos", Context.MODE_PRIVATE)
+        savedX = if (prefs.contains("x")) prefs.getInt("x", 0) else (dm.widthPixels - width) / 2
+        savedY = if (prefs.contains("y")) prefs.getInt("y", 0) else dm.heightPixels - dp(260)
+
+        lp = WindowManager.LayoutParams(
+            width,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM
-            y = dp(90)
-            x = 0
+            gravity = Gravity.TOP or Gravity.START
+            x = savedX
+            y = savedY
         }
+
+        box.setOnTouchListener { _, ev ->
+            if (!editMode) return@setOnTouchListener false
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    moveAnim?.cancel()
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dm2 = resources.displayMetrics
+                    val maxX = (dm2.widthPixels - lp.width).coerceAtLeast(0)
+                    val maxY = (dm2.heightPixels - box.height).coerceAtLeast(0)
+                    lp.x = (startX + (ev.rawX - downRawX).toInt()).coerceIn(0, maxX)
+                    lp.y = (startY + (ev.rawY - downRawY).toInt()).coerceIn(0, maxY)
+                    savedX = lp.x
+                    savedY = lp.y
+                    wm.updateViewLayout(box, lp)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    getSharedPreferences("pos", Context.MODE_PRIVATE).edit()
+                        .putInt("x", savedX).putInt("y", savedY).apply()
+                    true
+                }
+                else -> false
+            }
+        }
+
         wm.addView(box, lp)
+    }
+
+    private fun setEditMode(on: Boolean) {
+        val box = root ?: return
+        editMode = on
+        lp.flags = if (on) {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        bg.setColor(if (on) 0x80000000.toInt() else 0x30000000)
+        bg.setStroke(if (on) dp(2) else 0, Color.WHITE)
+        wm.updateViewLayout(box, lp)
+    }
+
+    // ---------- Teclado ----------
+
+    private fun targetY(): Int {
+        var y = savedY
+        val ime = ImeState.top
+        val box = root
+        if (!editMode && ime > 0 && box != null) {
+            val maxY = ime - box.height - dp(8)
+            if (y > maxY) y = maxY
+        }
+        return y.coerceAtLeast(0)
+    }
+
+    private fun followKeyboard() {
+        val box = root ?: return
+        if (editMode || !shown) return
+        val ty = targetY()
+        if (ty == lp.y) return
+        if (moveAnim?.isRunning == true && (moveAnim?.animatedValue as? Int) == ty) return
+        moveAnim?.cancel()
+        moveAnim = ValueAnimator.ofInt(lp.y, ty).apply {
+            duration = 220
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                lp.y = it.animatedValue as Int
+                runCatching { wm.updateViewLayout(box, lp) }
+            }
+            start()
+        }
+    }
+
+    // ---------- Animaciones ----------
+
+    private fun animateIn(v: View, fromY: Float, toAlpha: Float, delay: Long) {
+        v.animate().cancel()
+        v.alpha = 0f
+        v.translationY = fromY
+        v.animate()
+            .alpha(toAlpha)
+            .translationY(0f)
+            .setStartDelay(delay)
+            .setDuration(260)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun showBox(r: View) {
+        if (shown) return
+        shown = true
+        r.animate().cancel()
+        r.visibility = View.VISIBLE
+        r.animate().alpha(1f).setDuration(250).start()
+    }
+
+    private fun hideBox(r: View) {
+        if (!shown) return
+        shown = false
+        r.animate().cancel()
+        r.animate().alpha(0f).setDuration(250).withEndAction {
+            if (!shown) r.visibility = View.GONE
+        }.start()
+    }
+
+    private fun show(curIn: String, nextIn: String) {
+        val r = root ?: return
+        var cur = curIn
+        var next = nextIn
+        if (editMode && cur.isEmpty() && next.isEmpty()) {
+            cur = "Arrástrame para moverme"
+            next = "Usa Mover en la notificación para bloquear"
+        }
+        if (cur.isEmpty() && next.isEmpty()) {
+            hideBox(r)
+            return
+        }
+        showBox(r)
+        if (currentView.text.toString() != cur) {
+            currentView.text = cur
+            animateIn(currentView, dp(12).toFloat(), 1f, 0L)
+        }
+        if (nextView.text.toString() != next) {
+            nextView.text = next
+            animateIn(nextView, dp(8).toFloat(), 0.7f, 90L)
+        }
     }
 
     // ---------- Lógica de música ----------
@@ -218,17 +395,6 @@ class OverlayService : Service() {
         val cur = if (idx >= 0) l[idx].text else "♪"
         val nxt = l.getOrNull(idx + 1)?.text ?: ""
         show(cur.ifBlank { "♪" }, nxt)
-    }
-
-    private fun show(cur: String, next: String) {
-        val r = root ?: return
-        if (cur.isEmpty() && next.isEmpty()) {
-            r.visibility = android.view.View.GONE
-            return
-        }
-        r.visibility = android.view.View.VISIBLE
-        if (currentView.text.toString() != cur) currentView.text = cur
-        if (nextView.text.toString() != next) nextView.text = next
     }
 
     /** Quita cosas típicas de YouTube: (Official Video), [Lyrics], etc. */
